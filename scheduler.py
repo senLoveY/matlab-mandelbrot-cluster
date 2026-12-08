@@ -1,7 +1,10 @@
 import argparse
 import base64
+import ipaddress
 import json
+import socket
 import struct
+import subprocess
 import sys
 import time
 import zlib
@@ -12,12 +15,51 @@ from threading import Lock
 from uuid import uuid4
 
 LEASE_SECONDS = 12
+ONLINE_SECONDS = 4
 MANDELBROT_SIZE = 2400
 MANDELBROT_ROWS = 40
 MANDELBROT_ITERATIONS = 20
 MANDELBROT_EPSILON = 0.001
 MANDELBROT_REQUEST_LIMIT = 1_048_576
 PANEL = Path(__file__).with_name("panel.html")
+
+
+def network_command(*args):
+    try:
+        return subprocess.run(
+            args, check=True, capture_output=True, text=True, timeout=1
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def detect_mac_lan_address():
+    if sys.platform != "darwin":
+        return None
+
+    interfaces = [
+        name
+        for _, name in socket.if_nameindex()
+        if name.startswith("en") and name[2:].isdigit()
+    ]
+    # Prefer the default network interface and skip virtual bridges and VPN tunnels.
+    for line in network_command("/sbin/route", "-n", "get", "default").splitlines():
+        key, _, interface = line.strip().partition(":")
+        if key == "interface" and interface.strip() in interfaces:
+            interfaces.remove(interface.strip())
+            interfaces.insert(0, interface.strip())
+            break
+    for interface in interfaces:
+        candidate = network_command("/usr/sbin/ipconfig", "getifaddr", interface)
+        try:
+            address = ipaddress.IPv4Address(candidate)
+        except ipaddress.AddressValueError:
+            continue
+        if address.is_private and not (
+            address.is_loopback or address.is_link_local or address.is_unspecified
+        ):
+            return str(address)
+    return None
 
 
 def png_chunk(kind, data):
@@ -29,9 +71,13 @@ def render_mandelbrot(strips, size):
     # An indexed PNG keeps the preview compact while retaining every pixel.
     palette = bytearray()
     for level in range(256):
-        palette.extend((min(255, level * 255 // 96),
-                        min(255, max(0, (level - 96) * 255 // 96)),
-                        min(255, max(0, (level - 192) * 255 // 63))))
+        palette.extend(
+            (
+                min(255, level * 255 // 96),
+                min(255, max(0, (level - 96) * 255 // 96)),
+                min(255, max(0, (level - 192) * 255 // 63)),
+            )
+        )
     scanlines = bytearray()
     for strip in reversed(strips):
         values = array("d")
@@ -41,14 +87,18 @@ def render_mandelbrot(strips, size):
         # Positive imaginary coordinates appear above negative coordinates.
         for start in range(len(values) - size, -1, -size):
             scanlines.append(0)
-            scanlines.extend(round(value * 255) if 0 <= value <= 1 else 0
-                             for value in values[start:start + size])
-    return b"\x89PNG\r\n\x1a\n" + b"".join((
-        png_chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 3, 0, 0, 0)),
-        png_chunk(b"PLTE", palette),
-        png_chunk(b"IDAT", zlib.compress(scanlines)),
-        png_chunk(b"IEND", b""),
-    ))
+            scanlines.extend(
+                round(value * 255) if 0 <= value <= 1 else 0
+                for value in values[start : start + size]
+            )
+    return b"\x89PNG\r\n\x1a\n" + b"".join(
+        (
+            png_chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 3, 0, 0, 0)),
+            png_chunk(b"PLTE", palette),
+            png_chunk(b"IDAT", zlib.compress(scanlines)),
+            png_chunk(b"IEND", b""),
+        )
+    )
 
 
 class Scheduler:
@@ -62,6 +112,7 @@ class Scheduler:
         self.completed_at = None
         self.run_id = None
         self.preview_image = None
+        self.benchmark = None
 
     def expire(self, now):
         for block in self.blocks:
@@ -69,50 +120,103 @@ class Scheduler:
                 block.update(state="waiting", worker=None, ticket=None)
                 self.requeues += 1
 
-    def start(self):
+    def start(self, now, reference=None):
         if any(block["state"] != "done" for block in self.blocks):
             return {"started": False}
+        if reference is None:
+            self.benchmark = None
+        else:
+            online = [
+                name
+                for name, (seen, _) in self.workers.items()
+                if now - seen < ONLINE_SECONDS
+            ]
+            if len(online) != 2 or reference not in online:
+                return {
+                    "started": False,
+                    "error": "Connect exactly two workers and select one.",
+                }
+            partner = next(name for name in online if name != reference)
+            self.benchmark = {
+                "participants": (reference, partner),
+                "one": None,
+                "two": None,
+                "accepted_first": {},
+            }
+        self.reset_run()
+        return {"started": True}
+
+    def reset_run(self):
         starts = range(1, MANDELBROT_SIZE + 1, MANDELBROT_ROWS)
         self.blocks = [
-            {"id": index, "first": first,
-             "last": min(first + MANDELBROT_ROWS - 1, MANDELBROT_SIZE),
-             "state": "waiting", "worker": None}
+            {
+                "id": index,
+                "first": first,
+                "last": min(first + MANDELBROT_ROWS - 1, MANDELBROT_SIZE),
+                "state": "waiting",
+                "worker": None,
+            }
             for index, first in enumerate(starts, start=1)
         ]
         self.requeues = 0
-        self.started_at = time.monotonic()
+        self.started_at = None
         self.completed_at = None
         self.run_id = uuid4().hex
         self.preview_image = None
-        return {"started": True}
 
     def claim(self, worker, now, address):
         self.workers[worker] = (now, address)
+        if self.benchmark is not None:
+            participants = self.benchmark["participants"]
+            eligible = (
+                participants[:1] if self.benchmark["one"] is None else participants
+            )
+            if worker not in eligible:
+                return {"task": None}
         for block in self.blocks:
             if block["state"] == "running" and block["worker"] == worker:
                 return {"task": self.task(block)}
         for block in self.blocks:
             if block["state"] == "waiting":
-                block.update(state="running", worker=worker,
-                             expires=now + LEASE_SECONDS, ticket=uuid4().hex)
+                block.update(
+                    state="running",
+                    worker=worker,
+                    expires=now + LEASE_SECONDS,
+                    ticket=uuid4().hex,
+                )
+                if self.started_at is None:
+                    self.started_at = now
                 return {"task": self.task(block)}
         return {"task": None}
 
     def task(self, block):
         task = {key: block[key] for key in ("id", "first", "last", "ticket")}
         # Previously copied workers use this field to select the Mandelbrot calculation.
-        task.update(mode="mandelbrot", size=MANDELBROT_SIZE,
-                    iterations=MANDELBROT_ITERATIONS, epsilon=MANDELBROT_EPSILON)
+        task.update(
+            mode="mandelbrot",
+            size=MANDELBROT_SIZE,
+            iterations=MANDELBROT_ITERATIONS,
+            epsilon=MANDELBROT_EPSILON,
+        )
         return task
 
     def finish(self, worker, payload):
         ticket = payload.get("ticket")
         if not isinstance(ticket, str):
             raise ValueError("Missing assignment ticket")
-        block = next((b for b in self.blocks if b.get("ticket") == ticket
-                      and b["worker"] == worker), None)
+        block = next(
+            (
+                b
+                for b in self.blocks
+                if b.get("ticket") == ticket and b["worker"] == worker
+            ),
+            None,
+        )
         if block is None:
-            return {"accepted": False}
+            accepted = self.benchmark is not None and (
+                self.benchmark["accepted_first"].get(ticket) == worker
+            )
+            return {"accepted": accepted}
         if block["state"] == "done":
             return {"accepted": True}
         pixels = payload.get("pixels")
@@ -125,26 +229,77 @@ class Scheduler:
         block.update(state="done", values=values)
         if self.complete():
             self.completed_at = time.monotonic()
+            if self.benchmark is not None:
+                self.finish_benchmark_phase()
         return {"accepted": True}
+
+    def finish_benchmark_phase(self):
+        run = {
+            "elapsedSeconds": self.completed_at - self.started_at,
+            "blocks": {
+                name: sum(block["worker"] == name for block in self.blocks)
+                for name in self.benchmark["participants"]
+            },
+        }
+        if self.benchmark["one"] is None:
+            self.benchmark["one"] = run
+            self.benchmark["accepted_first"] = {
+                block["ticket"]: block["worker"] for block in self.blocks
+            }
+            self.reset_run()
+        else:
+            self.benchmark["two"] = run
+
+    def benchmark_status(self, now):
+        if self.benchmark is None:
+            return None
+        one = self.benchmark["one"]
+        two = self.benchmark["two"]
+        return {
+            "reference": self.benchmark["participants"][0],
+            "one": one,
+            "two": two,
+            "phase": "complete" if two else "two" if one else "one",
+            "activeSeconds": (
+                now - self.started_at
+                if self.started_at is not None and not two
+                else None
+            ),
+        }
 
     def status(self, now):
         return {
-            "workers": [{"name": name, "address": address, "lastSeenSeconds": round(now - seen, 1),
-                         "done": sum(b["state"] == "done" and b["worker"] == name
-                                     for b in self.blocks)}
-                        for name, (seen, address) in sorted(self.workers.items())],
-            "blocks": [{key: block[key] for key in
-                        ("id", "first", "last", "worker", "state")}
-                       for block in self.blocks],
+            "workers": [
+                {
+                    "name": name,
+                    "address": address,
+                    "lastSeenSeconds": round(now - seen, 1),
+                    "online": now - seen < ONLINE_SECONDS,
+                    "done": sum(
+                        b["state"] == "done" and b["worker"] == name
+                        for b in self.blocks
+                    ),
+                }
+                for name, (seen, address) in sorted(self.workers.items())
+            ],
+            "blocks": [
+                {key: block[key] for key in ("id", "first", "last", "worker", "state")}
+                for block in self.blocks
+            ],
             "requeues": self.requeues,
             "previewUrl": f"/preview/{self.run_id}.png" if self.complete() else None,
+            "benchmark": self.benchmark_status(now),
         }
 
     def results(self):
         complete = self.complete()
-        return {"complete": complete, "size": MANDELBROT_SIZE,
-                "iterations": MANDELBROT_ITERATIONS, "epsilon": MANDELBROT_EPSILON,
-                "elapsedSeconds": self.completed_at - self.started_at if complete else None}
+        return {
+            "complete": complete,
+            "size": MANDELBROT_SIZE,
+            "iterations": MANDELBROT_ITERATIONS,
+            "epsilon": MANDELBROT_EPSILON,
+            "elapsedSeconds": self.completed_at - self.started_at if complete else None,
+        }
 
     def complete(self):
         return bool(self.blocks) and all(b["state"] == "done" for b in self.blocks)
@@ -210,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200 if result is not None else 404, result)
 
     def do_POST(self):
-        if self.path not in ("/start", "/claim", "/finish"):
+        if self.path not in ("/start", "/benchmark", "/claim", "/finish"):
             self.send_json(404, {"error": "Unknown endpoint"})
             return
         try:
@@ -225,7 +380,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(size))
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
-            if self.path != "/start":
+            if self.path == "/benchmark":
+                reference = payload.get("reference")
+                if not isinstance(reference, str) or not reference:
+                    raise ValueError("Select the reference worker")
+            elif self.path != "/start":
                 worker = payload.get("worker")
                 if not isinstance(worker, str) or not 1 <= len(worker) <= 64:
                     raise ValueError("Expected a worker name")
@@ -233,7 +392,9 @@ class Handler(BaseHTTPRequestHandler):
                 now = time.monotonic()
                 scheduler.expire(now)
                 if self.path == "/start":
-                    result = scheduler.start()
+                    result = scheduler.start(now)
+                elif self.path == "/benchmark":
+                    result = scheduler.start(now, reference)
                 elif self.path == "/claim":
                     result = scheduler.claim(worker, now, self.client_address[0])
                 else:
@@ -250,13 +411,33 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Dispatch Mandelbrot blocks to MATLAB workers.")
-    parser.add_argument("--bind", default="127.0.0.1")
+    parser = argparse.ArgumentParser(
+        description="Dispatch Mandelbrot blocks to MATLAB workers."
+    )
+    parser.add_argument(
+        "--bind", help="IPv4 address to listen on (default: detect the Mac LAN address)"
+    )
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
-    with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
+    bind_address = args.bind or detect_mac_lan_address()
+    if bind_address is None:
+        print(
+            "No LAN address detected. The server will listen on this computer only. "
+            "Use --bind to select a LAN address manually.",
+            file=sys.stderr,
+            flush=True,
+        )
+        bind_address = "127.0.0.1"
+    with ThreadingHTTPServer((bind_address, args.port), Handler) as server:
         server.scheduler = Scheduler()
-        print(f"Panel: http://{args.bind}:{server.server_port}", flush=True)
+        host, port = server.server_address
+        if host == "0.0.0.0":
+            host = detect_mac_lan_address() or "127.0.0.1"
+        url = f"http://{host}:{port}"
+        print(f"Panel: {url}", flush=True)
+        print(f'MATLAB 1st Node:     worker("{url}", "Mac", 0)', flush=True)
+        if not ipaddress.IPv4Address(host).is_loopback:
+            print(f'MATLAB 2nd Node:     worker("{url}", "Windows", 0)', flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

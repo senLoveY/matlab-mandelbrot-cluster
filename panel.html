@@ -13,6 +13,13 @@ h1 { margin: 0; font-size: clamp(24px, 4vw, 36px); }
 h2 { font-size: 19px; margin: 0 0 14px; }
 button { padding: 10px 16px; border: 0; border-radius: 6px; background: #1951b5; color: white; font: inherit; cursor: pointer; }
 button:disabled { background: #e2e8f4; color: #48566e; cursor: default; }
+.benchmark-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+.benchmark-controls select { max-width: 100%; padding: 8px; border: 1px solid #d5deed; border-radius: 6px; background: white; color: inherit; font: inherit; }
+.benchmark-controls button { border: 1px solid #1951b5; background: white; color: #1951b5; }
+.benchmark-controls button:disabled { border-color: #d5deed; background: #e2e8f4; color: #48566e; }
+#benchmark-availability { margin: 10px 0 0; color: #40506a; }
+#benchmark-results { margin-top: 16px; }
+#benchmark-results p { margin: 12px 0 0; }
 section { margin-top: 20px; padding: 18px; border: 1px solid #d5deed; border-radius: 8px; background: white; }
 progress { display: block; width: 100%; height: 12px; accent-color: #1951b5; }
 #preview-plot { max-width: 744px; margin: 0 auto; }
@@ -40,6 +47,24 @@ th { color: #40506a; font-size: 14px; }
 <h2>Прогресс</h2>
 <p id="counts">Заданий пока нет</p>
 <progress id="progress" value="0" max="1" aria-label="Завершённые блоки"></progress>
+</section>
+<section>
+<h2>Сравнение времени</h2>
+<div class="benchmark-controls">
+<label for="reference-worker">Узел для первого прогона</label>
+<select id="reference-worker" disabled><option value="">Нет активных воркеров</option></select>
+<button id="compare" type="button" disabled>Сравнить 1 и 2 узла</button>
+</div>
+<p id="benchmark-availability" role="status" hidden></p>
+<div id="benchmark-results" hidden>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Прогон</th><th>Время</th><th>Обработано блоков</th></tr></thead>
+<tbody id="benchmark-runs"></tbody>
+</table>
+</div>
+<p id="benchmark-summary" role="status"></p>
+</div>
 </section>
 <section id="preview" hidden>
 <h2>Результат</h2>
@@ -81,6 +106,12 @@ th { color: #40506a; font-size: 14px; }
 <script>
 const messages = {waiting: 'В очереди', running: 'В работе', done: 'Готово'};
 const start = document.querySelector('#start');
+const compare = document.querySelector('#compare');
+const referenceWorker = document.querySelector('#reference-worker');
+const benchmarkAvailability = document.querySelector('#benchmark-availability');
+const benchmarkResults = document.querySelector('#benchmark-results');
+const benchmarkRuns = document.querySelector('#benchmark-runs');
+const benchmarkSummary = document.querySelector('#benchmark-summary');
 const message = document.querySelector('#message');
 const counts = document.querySelector('#counts');
 const progress = document.querySelector('#progress');
@@ -92,6 +123,9 @@ const previewImage = document.querySelector('#preview-image');
 const previewStatus = document.querySelector('#preview-status');
 let requestedPreview = null;
 let refreshId = 0;
+let launching = false;
+let onlineWorkers = [];
+const decimals = new Intl.NumberFormat('ru-RU', {minimumFractionDigits: 2, maximumFractionDigits: 2});
 
 function drawAxes() {
     const labels = document.querySelector('#axis-labels');
@@ -158,6 +192,51 @@ function renderRows(table, rows, colspan, emptyText) {
     }
 }
 
+function updateBenchmarkControls(names, reason) {
+    if (names.join('\n') !== onlineWorkers.join('\n')) {
+        const previous = referenceWorker.value;
+        onlineWorkers = names;
+        const options = names.length ? names.map(name => new Option(name, name))
+            : [new Option('Нет активных воркеров', '')];
+        referenceWorker.replaceChildren(...options);
+        if (names.includes(previous)) referenceWorker.value = previous;
+        else if (names.includes('Mac')) referenceWorker.value = 'Mac';
+    }
+    referenceWorker.disabled = Boolean(reason);
+    compare.disabled = referenceWorker.disabled;
+    if (benchmarkAvailability.textContent !== reason) benchmarkAvailability.textContent = reason;
+    benchmarkAvailability.hidden = !reason;
+}
+
+function renderBenchmark(benchmark) {
+    benchmarkResults.hidden = !benchmark;
+    if (!benchmark) return;
+    const rows = [
+        ['1 узел', benchmark.one, 'one'],
+        ['2 узла', benchmark.two, 'two'],
+    ].map(([label, run, phase]) => [
+        label,
+        run ? `${decimals.format(run.elapsedSeconds)} с`
+            : benchmark.phase === phase && benchmark.activeSeconds !== null
+                ? `${decimals.format(benchmark.activeSeconds)} с (идёт расчёт)` : '—',
+        run ? Object.entries(run.blocks).filter(([, count]) => count > 0)
+            .map(([name, count]) => `${name} — ${count}`).join(', ') : '—',
+    ]);
+    renderRows(benchmarkRuns, rows, 3, '');
+    if (!benchmark.two) {
+        benchmarkSummary.textContent = benchmark.phase === 'one'
+            ? `Первый прогон выполняет ${benchmark.reference}.` : 'Идёт прогон с двумя узлами.';
+        return;
+    }
+    if (Object.values(benchmark.two.blocks).some(count => count === 0)) {
+        benchmarkSummary.textContent = 'Во втором прогоне работал только один узел. Повторите замер с двумя воркерами.';
+        return;
+    }
+    const speedup = benchmark.one.elapsedSeconds / benchmark.two.elapsedSeconds;
+    const direction = speedup > 1 ? 'быстрее' : speedup < 1 ? 'медленнее' : 'столько же по времени';
+    benchmarkSummary.textContent = `Два узла — ${direction}. Ускорение ${decimals.format(speedup)}×.`;
+}
+
 async function refresh() {
     const requestId = ++refreshId;
     try {
@@ -167,14 +246,25 @@ async function refresh() {
         if (requestId !== refreshId) return;
         const done = status.blocks.filter(block => block.state === 'done').length;
         const total = status.blocks.length;
-        const online = status.workers.filter(worker => worker.lastSeenSeconds < 4).length;
+        const online = status.workers.filter(worker => worker.online ?? (worker.lastSeenSeconds < 4))
+            .map(worker => worker.name);
         counts.textContent = total
             ? `Готово ${done} из ${total}. Повторно выдано: ${status.requeues}.`
             : 'Заданий пока нет';
         progress.max = total || 1;
         progress.value = done;
-        start.disabled = done < total || online < 2;
-        message.textContent = online < 2 && !total
+        start.disabled = launching || done < total || online.length < 2;
+        let comparisonUnavailable = '';
+        if (!('benchmark' in status)) {
+            comparisonUnavailable = 'Перезапустите Python-диспетчер, чтобы включить сравнение.';
+        } else if (launching || done < total) {
+            comparisonUnavailable = 'Сравнение доступно после завершения текущего прогона.';
+        } else if (online.length !== 2) {
+            comparisonUnavailable = `Для сравнения нужны два активных воркера. Сейчас в сети: ${online.length}.`;
+        }
+        updateBenchmarkControls(online, comparisonUnavailable);
+        renderBenchmark(status.benchmark);
+        message.textContent = online.length < 2 && !total
             ? 'Запустите MATLAB-воркеры на двух компьютерах.'
             : total && done === total ? 'Расчёт завершён.' : '';
         updatePreview(status.previewUrl ?? null);
@@ -187,22 +277,34 @@ async function refresh() {
     } catch (error) {
         if (requestId !== refreshId) return;
         start.disabled = true;
+        updateBenchmarkControls([], 'Нет связи с диспетчером.');
         message.textContent = 'Связь с диспетчером прервана.';
     }
 }
 
-start.addEventListener('click', async () => {
+async function launch(path, payload) {
+    if (launching) return;
+    launching = true;
     start.disabled = true;
+    compare.disabled = true;
+    referenceWorker.disabled = true;
     try {
-        const response = await fetch('/start', {
-            method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+        const response = await fetch(path, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
         });
-        if (!response.ok) throw new Error('Start failed');
+        const result = await response.json();
+        if (!response.ok || !result.started) throw new Error('Start failed');
+        launching = false;
         await refresh();
     } catch (error) {
         message.textContent = 'Не удалось запустить расчёт.';
+    } finally {
+        launching = false;
     }
-});
+}
+
+start.addEventListener('click', () => launch('/start', {}));
+compare.addEventListener('click', () => launch('/benchmark', {reference: referenceWorker.value}));
 
 async function poll() {
     await refresh();
