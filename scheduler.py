@@ -435,9 +435,9 @@ def main():
             host = detect_mac_lan_address() or "127.0.0.1"
         url = f"http://{host}:{port}"
         print(f"Panel: {url}", flush=True)
-        print(f'MATLAB 1st Node:     worker("{url}", "Mac", 0)', flush=True)
+        print(f'MATLAB 1st Node:     worker("{url}", "first", 0)', flush=True)
         if not ipaddress.IPv4Address(host).is_loopback:
-            print(f'MATLAB 2nd Node:     worker("{url}", "Windows", 0)', flush=True)
+            print(f'MATLAB 2nd Node:     worker("{url}", "second", 0)', flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
