@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Множество Мандельброта</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; background: #f5f7fb; color: #17233a; font: 16px system-ui, sans-serif; }
+main { width: min(940px, 100% - 32px); margin: 40px auto; }
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+h1 { margin: 0; font-size: clamp(24px, 4vw, 36px); }
+h2 { font-size: 19px; margin: 0 0 14px; }
+button { padding: 10px 16px; border: 0; border-radius: 6px; background: #1951b5; color: white; font: inherit; cursor: pointer; }
+button:disabled { background: #e2e8f4; color: #48566e; cursor: default; }
+section { margin-top: 20px; padding: 18px; border: 1px solid #d5deed; border-radius: 8px; background: white; }
+progress { display: block; width: 100%; height: 12px; accent-color: #1951b5; }
+.table-wrap { overflow: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th, td { padding: 8px 10px; white-space: nowrap; border-bottom: 1px solid #e1e6ef; }
+th { color: #40506a; font-size: 14px; }
+#message { min-height: 1.5em; margin-bottom: 0; }
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Множество Мандельброта</h1>
+<button id="start" type="button" disabled>Запустить расчёт</button>
+</header>
+<p id="message" role="status">Подключение к диспетчеру…</p>
+<section>
+<h2>Прогресс</h2>
+<p id="counts">Заданий пока нет</p>
+<progress id="progress" value="0" max="1" aria-label="Завершённые блоки"></progress>
+</section>
+<section>
+<h2>Воркеры MATLAB</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Компьютер</th><th>IP-адрес</th><th>Последняя связь</th><th>Завершено блоков</th></tr></thead>
+<tbody id="workers"></tbody>
+</table>
+</div>
+</section>
+<section>
+<h2>Задания</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Блок</th><th>Строки матрицы</th><th>Воркер</th><th>Состояние</th></tr></thead>
+<tbody id="blocks"></tbody>
+</table>
+</div>
+</section>
+</main>
+<script>
+const messages = {waiting: 'В очереди', running: 'В работе', done: 'Готово'};
+const start = document.querySelector('#start');
+const message = document.querySelector('#message');
+const counts = document.querySelector('#counts');
+const progress = document.querySelector('#progress');
+const workers = document.querySelector('#workers');
+const blocks = document.querySelector('#blocks');
+
+function renderRows(table, rows, colspan, emptyText) {
+    table.replaceChildren();
+    if (rows.length === 0) {
+        const cell = table.insertRow().insertCell();
+        cell.colSpan = colspan;
+        cell.textContent = emptyText;
+        return;
+    }
+    for (const values of rows) {
+        const row = table.insertRow();
+        for (const value of values) row.insertCell().textContent = value;
+    }
+}
+
+async function refresh() {
+    try {
+        const response = await fetch('/status');
+        if (!response.ok) throw new Error('Status unavailable');
+        const status = await response.json();
+        const done = status.blocks.filter(block => block.state === 'done').length;
+        const total = status.blocks.length;
+        const online = status.workers.filter(worker => worker.lastSeenSeconds < 4).length;
+        counts.textContent = total
+            ? `Готово ${done} из ${total}. Повторно выдано: ${status.requeues}.`
+            : 'Заданий пока нет';
+        progress.max = total || 1;
+        progress.value = done;
+        start.disabled = done < total || online < 2;
+        message.textContent = online < 2 && !total
+            ? 'Запустите MATLAB-воркеры на двух компьютерах.'
+            : total && done === total ? 'Расчёт завершён. Откройте график в MATLAB.' : '';
+        renderRows(workers, status.workers.map(worker => [
+            worker.name, worker.address, `${worker.lastSeenSeconds.toFixed(1)} с назад`, worker.done
+        ]), 4, 'Воркеры ещё не подключились');
+        renderRows(blocks, status.blocks.map(block => [
+            block.id, `${block.first}–${block.last}`, block.worker ?? '—', messages[block.state]
+        ]), 4, 'Запустите расчёт, чтобы поставить блоки в очередь');
+    } catch (error) {
+        start.disabled = true;
+        message.textContent = 'Связь с диспетчером прервана.';
+    }
+}
+
+start.addEventListener('click', async () => {
+    start.disabled = true;
+    try {
+        const response = await fetch('/start', {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+        });
+        if (!response.ok) throw new Error('Start failed');
+        await refresh();
+    } catch (error) {
+        message.textContent = 'Не удалось запустить расчёт.';
+    }
+});
+
+async function poll() {
+    await refresh();
+    setTimeout(poll, 800);
+}
+
+poll();
+</script>
+</body>
+</html>
