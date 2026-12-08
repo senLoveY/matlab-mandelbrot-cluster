@@ -1,7 +1,11 @@
 import argparse
 import base64
 import json
+import struct
+import sys
 import time
+import zlib
+from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -16,14 +20,48 @@ MANDELBROT_REQUEST_LIMIT = 1_048_576
 PANEL = Path(__file__).with_name("panel.html")
 
 
+def png_chunk(kind, data):
+    checksum = zlib.crc32(data, zlib.crc32(kind))
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+
+def render_mandelbrot(strips, size):
+    # An indexed PNG keeps the preview compact while retaining every pixel.
+    palette = bytearray()
+    for level in range(256):
+        palette.extend((min(255, level * 255 // 96),
+                        min(255, max(0, (level - 96) * 255 // 96)),
+                        min(255, max(0, (level - 192) * 255 // 63))))
+    scanlines = bytearray()
+    for strip in reversed(strips):
+        values = array("d")
+        values.frombytes(strip)
+        if sys.byteorder == "big":
+            values.byteswap()
+        # Positive imaginary coordinates appear above negative coordinates.
+        for start in range(len(values) - size, -1, -size):
+            scanlines.append(0)
+            scanlines.extend(round(value * 255) if 0 <= value <= 1 else 0
+                             for value in values[start:start + size])
+    return b"\x89PNG\r\n\x1a\n" + b"".join((
+        png_chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 3, 0, 0, 0)),
+        png_chunk(b"PLTE", palette),
+        png_chunk(b"IDAT", zlib.compress(scanlines)),
+        png_chunk(b"IEND", b""),
+    ))
+
+
 class Scheduler:
     def __init__(self):
         self.lock = Lock()
+        self.preview_lock = Lock()
         self.blocks = []
         self.workers = {}
         self.requeues = 0
         self.started_at = None
         self.completed_at = None
+        self.run_id = None
+        self.preview_image = None
 
     def expire(self, now):
         for block in self.blocks:
@@ -44,6 +82,8 @@ class Scheduler:
         self.requeues = 0
         self.started_at = time.monotonic()
         self.completed_at = None
+        self.run_id = uuid4().hex
+        self.preview_image = None
         return {"started": True}
 
     def claim(self, worker, now, address):
@@ -97,6 +137,7 @@ class Scheduler:
                         ("id", "first", "last", "worker", "state")}
                        for block in self.blocks],
             "requeues": self.requeues,
+            "previewUrl": f"/preview/{self.run_id}.png" if self.complete() else None,
         }
 
     def results(self):
@@ -107,6 +148,21 @@ class Scheduler:
 
     def complete(self):
         return bool(self.blocks) and all(b["state"] == "done" for b in self.blocks)
+
+    def preview(self, path):
+        with self.preview_lock:
+            with self.lock:
+                run_id = self.run_id
+                if path != f"/preview/{run_id}.png" or not self.complete():
+                    return None
+                if self.preview_image is not None:
+                    return self.preview_image
+                strips = tuple(block["values"] for block in self.blocks)
+            image = render_mandelbrot(strips, MANDELBROT_SIZE)
+            with self.lock:
+                if self.run_id == run_id:
+                    self.preview_image = image
+            return image
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -128,6 +184,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, "text/html; charset=utf-8", PANEL.read_bytes())
             return
         scheduler = self.server.scheduler
+        if self.path.startswith("/preview/"):
+            image = scheduler.preview(self.path)
+            if image is None:
+                self.send_json(404, {"error": "Image unavailable"})
+            else:
+                self.send_body(200, "image/png", image)
+            return
         strips = None
         with scheduler.lock:
             now = time.monotonic()

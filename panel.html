@@ -15,6 +15,13 @@ button { padding: 10px 16px; border: 0; border-radius: 6px; background: #1951b5;
 button:disabled { background: #e2e8f4; color: #48566e; cursor: default; }
 section { margin-top: 20px; padding: 18px; border: 1px solid #d5deed; border-radius: 8px; background: white; }
 progress { display: block; width: 100%; height: 12px; accent-color: #1951b5; }
+#preview-plot { max-width: 744px; margin: 0 auto; }
+#preview-plot svg { display: block; width: 100%; height: auto; }
+#preview-image { display: block; width: 100%; height: 100%; }
+.plot-axis { fill: none; stroke: #40506a; stroke-width: 1.2; }
+.plot-axis-labels { fill: #17233a; font-size: 17px; }
+.plot-axis-title { font-size: 21px; }
+@media (max-width: 480px) { .plot-axis-labels .minor-label { display: none; } }
 .table-wrap { overflow: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; }
 th, td { padding: 8px 10px; white-space: nowrap; border-bottom: 1px solid #e1e6ef; }
@@ -33,6 +40,24 @@ th { color: #40506a; font-size: 14px; }
 <h2>Прогресс</h2>
 <p id="counts">Заданий пока нет</p>
 <progress id="progress" value="0" max="1" aria-label="Завершённые блоки"></progress>
+</section>
+<section id="preview" hidden>
+<h2>Результат</h2>
+<p id="preview-status" role="status"></p>
+<figure id="preview-plot" hidden>
+<svg viewBox="0 0 744 720" role="img" aria-labelledby="plot-title">
+<title id="plot-title">Множество Мандельброта с осями Re(C) и Im(C)</title>
+<foreignObject x="64" y="14" width="640" height="640">
+<img id="preview-image" alt="" width="2400" height="2400">
+</foreignObject>
+<rect class="plot-axis" x="64" y="14" width="640" height="640"/>
+<path class="plot-axis" id="axis-ticks"/>
+<g class="plot-axis-labels" id="axis-labels">
+<text class="plot-axis-title" x="384" y="708" text-anchor="middle">Re(C)</text>
+<text class="plot-axis-title" x="19" y="334" text-anchor="middle" transform="rotate(-90 19 334)">Im(C)</text>
+</g>
+</svg>
+</figure>
 </section>
 <section>
 <h2>Воркеры MATLAB</h2>
@@ -61,6 +86,63 @@ const counts = document.querySelector('#counts');
 const progress = document.querySelector('#progress');
 const workers = document.querySelector('#workers');
 const blocks = document.querySelector('#blocks');
+const preview = document.querySelector('#preview');
+const previewPlot = document.querySelector('#preview-plot');
+const previewImage = document.querySelector('#preview-image');
+const previewStatus = document.querySelector('#preview-status');
+let requestedPreview = null;
+let refreshId = 0;
+
+function drawAxes() {
+    const labels = document.querySelector('#axis-labels');
+    let marks = '';
+    function label(value, x, y, anchor, minor) {
+        const text = document.createElementNS(labels.namespaceURI, 'text');
+        text.setAttribute('x', x);
+        text.setAttribute('y', y);
+        text.setAttribute('text-anchor', anchor);
+        text.textContent = String(value).replace('-', '−');
+        if (minor) text.classList.add('minor-label');
+        labels.append(text);
+    }
+
+    // Both plot axes span two units, with one tick every 0.2.
+    for (let tick = 0; tick <= 10; tick++) {
+        const x = 64 + 64 * tick;
+        const y = 14 + 64 * tick;
+        marks += `M${x} 654v7 M64 ${y}h-7 `;
+        label((-16 + 2 * tick) / 10, x, 682, 'middle', tick % 2 !== 0);
+        label((10 - 2 * tick) / 10, 52, y + 6, 'end', tick % 2 !== 0);
+    }
+    document.querySelector('#axis-ticks').setAttribute('d', marks);
+}
+
+function updatePreview(url) {
+    if (!url) {
+        requestedPreview = null;
+        preview.hidden = true;
+        previewPlot.hidden = true;
+        previewImage.removeAttribute('src');
+        return;
+    }
+    if (url === requestedPreview) return;
+    requestedPreview = url;
+    preview.hidden = false;
+    previewPlot.hidden = true;
+
+    previewStatus.hidden = false;
+    previewStatus.textContent = 'Готовим изображение…';
+    previewImage.src = url;
+    previewImage.decode().then(() => {
+        if (requestedPreview !== url) return;
+        previewPlot.hidden = false;
+        previewStatus.hidden = true;
+    }).catch(() => {
+        if (requestedPreview !== url) return;
+        requestedPreview = null;
+        previewStatus.textContent = 'Изображение не загрузилось. Повторяем попытку…';
+    });
+}
 
 function renderRows(table, rows, colspan, emptyText) {
     table.replaceChildren();
@@ -77,10 +159,12 @@ function renderRows(table, rows, colspan, emptyText) {
 }
 
 async function refresh() {
+    const requestId = ++refreshId;
     try {
         const response = await fetch('/status');
         if (!response.ok) throw new Error('Status unavailable');
         const status = await response.json();
+        if (requestId !== refreshId) return;
         const done = status.blocks.filter(block => block.state === 'done').length;
         const total = status.blocks.length;
         const online = status.workers.filter(worker => worker.lastSeenSeconds < 4).length;
@@ -92,7 +176,8 @@ async function refresh() {
         start.disabled = done < total || online < 2;
         message.textContent = online < 2 && !total
             ? 'Запустите MATLAB-воркеры на двух компьютерах.'
-            : total && done === total ? 'Расчёт завершён. Откройте график в MATLAB.' : '';
+            : total && done === total ? 'Расчёт завершён.' : '';
+        updatePreview(status.previewUrl ?? null);
         renderRows(workers, status.workers.map(worker => [
             worker.name, worker.address, `${worker.lastSeenSeconds.toFixed(1)} с назад`, worker.done
         ]), 4, 'Воркеры ещё не подключились');
@@ -100,6 +185,7 @@ async function refresh() {
             block.id, `${block.first}–${block.last}`, block.worker ?? '—', messages[block.state]
         ]), 4, 'Запустите расчёт, чтобы поставить блоки в очередь');
     } catch (error) {
+        if (requestId !== refreshId) return;
         start.disabled = true;
         message.textContent = 'Связь с диспетчером прервана.';
     }
@@ -123,6 +209,7 @@ async function poll() {
     setTimeout(poll, 800);
 }
 
+drawAxes();
 poll();
 </script>
 </body>
