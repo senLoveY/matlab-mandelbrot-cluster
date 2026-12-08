@@ -24,19 +24,16 @@ MANDELBROT_REQUEST_LIMIT = 1_048_576
 PANEL = Path(__file__).with_name("panel.html")
 
 
-def network_command(*args):
+def network_command(*args, timeout=1):
     try:
         return subprocess.run(
-            args, check=True, capture_output=True, text=True, timeout=1
+            args, check=True, capture_output=True, text=True, timeout=timeout
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
 
 
-def detect_mac_lan_address():
-    if sys.platform != "darwin":
-        return None
-
+def mac_ipv4_candidates():
     interfaces = [
         name
         for _, name in socket.if_nameindex()
@@ -50,9 +47,32 @@ def detect_mac_lan_address():
             interfaces.insert(0, interface.strip())
             break
     for interface in interfaces:
-        candidate = network_command("/usr/sbin/ipconfig", "getifaddr", interface)
+        yield network_command("/usr/sbin/ipconfig", "getifaddr", interface)
+
+
+def windows_ipv4_candidates():
+    # Prefer the connected adapter with a gateway, then other connected adapters.
+    command = (
+        "Get-NetIPConfiguration -ErrorAction Stop | "
+        "Sort-Object @{Expression={if ($_.IPv4DefaultGateway) { 0 } else { 1 }}}, InterfaceIndex | "
+        "ForEach-Object { $_.IPv4Address.IPAddress }"
+    )
+    return network_command(
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command, timeout=7
+    ).splitlines()
+
+
+def detect_lan_address():
+    if sys.platform == "darwin":
+        candidates = mac_ipv4_candidates()
+    elif sys.platform == "win32":
+        candidates = windows_ipv4_candidates()
+    else:
+        return None
+
+    for candidate in candidates:
         try:
-            address = ipaddress.IPv4Address(candidate)
+            address = ipaddress.IPv4Address(candidate.strip())
         except ipaddress.AddressValueError:
             continue
         if address.is_private and not (
@@ -415,11 +435,11 @@ def main():
         description="Dispatch Mandelbrot blocks to MATLAB workers."
     )
     parser.add_argument(
-        "--bind", help="IPv4 address to listen on (default: detect the Mac LAN address)"
+        "--bind", help="IPv4 address to listen on (default: detect the LAN address on macOS or Windows)"
     )
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
-    bind_address = args.bind or detect_mac_lan_address()
+    bind_address = args.bind or detect_lan_address()
     if bind_address is None:
         print(
             "No LAN address detected. The server will listen on this computer only. "
@@ -432,7 +452,7 @@ def main():
         server.scheduler = Scheduler()
         host, port = server.server_address
         if host == "0.0.0.0":
-            host = detect_mac_lan_address() or "127.0.0.1"
+            host = detect_lan_address() or "127.0.0.1"
         url = f"http://{host}:{port}"
         print(f"Panel: {url}", flush=True)
         print(f'MATLAB 1st Node:     worker("{url}", "first", 0)', flush=True)
