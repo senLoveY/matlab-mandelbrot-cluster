@@ -1,5 +1,6 @@
 import argparse
 import base64
+import errno
 import ipaddress
 import json
 import socket
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 LEASE_SECONDS = 12
 ONLINE_SECONDS = 4
+DEFAULT_PORT = 8080
 MANDELBROT_SIZE = 2400
 MANDELBROT_ROWS = 40
 MANDELBROT_ITERATIONS = 20
@@ -27,7 +29,7 @@ PANEL = Path(__file__).with_name("panel.html")
 def network_command(*args, timeout=1):
     try:
         return subprocess.run(
-            args, check=True, capture_output=True, text=True, timeout=timeout
+            args, check=True, capture_output=True, text=True, errors="replace", timeout=timeout
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -57,9 +59,21 @@ def windows_ipv4_candidates():
         "Sort-Object @{Expression={if ($_.IPv4DefaultGateway) { 0 } else { 1 }}}, InterfaceIndex | "
         "ForEach-Object { $_.IPv4Address.IPAddress }"
     )
-    return network_command(
+    yield from network_command(
         "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command, timeout=7
     ).splitlines()
+    # A UDP connect selects the IPv4 source address without sending a datagram.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))
+            yield probe.getsockname()[0]
+    except OSError:
+        pass
+    try:
+        for *_, address in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            yield address[0]
+    except OSError:
+        pass
 
 
 def detect_lan_address():
@@ -430,6 +444,20 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(format_text, *args)
 
 
+def open_server(bind_address, port):
+    if port is not None:
+        return ThreadingHTTPServer((bind_address, port), Handler)
+    try:
+        return ThreadingHTTPServer((bind_address, DEFAULT_PORT), Handler)
+    except OSError as error:
+        if (error.errno not in (errno.EACCES, errno.EADDRINUSE)
+                and getattr(error, "winerror", None) not in (10013, 10048)):
+            raise
+    print(f"Port {DEFAULT_PORT} is unavailable. Selecting a free port.",
+          file=sys.stderr, flush=True)
+    return ThreadingHTTPServer((bind_address, 0), Handler)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Dispatch Mandelbrot blocks to MATLAB workers."
@@ -437,7 +465,9 @@ def main():
     parser.add_argument(
         "--bind", help="IPv4 address to listen on (default: detect the LAN address on macOS or Windows)"
     )
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--port", type=int, help=f"TCP port (default: {DEFAULT_PORT} or a free port if unavailable)"
+    )
     args = parser.parse_args()
     bind_address = args.bind or detect_lan_address()
     if bind_address is None:
@@ -448,7 +478,12 @@ def main():
             flush=True,
         )
         bind_address = "127.0.0.1"
-    with ThreadingHTTPServer((bind_address, args.port), Handler) as server:
+    try:
+        server = open_server(bind_address, args.port)
+    except OSError as error:
+        parser.exit(1, f"Could not listen on {bind_address}: {error}\n"
+                       "Check the local address or try --port 0.\n")
+    with server:
         server.scheduler = Scheduler()
         host, port = server.server_address
         if host == "0.0.0.0":
